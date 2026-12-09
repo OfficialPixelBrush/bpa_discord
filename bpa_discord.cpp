@@ -67,7 +67,7 @@ namespace {
 
 constexpr const char* ADDON_ID = "bpa_discord";
 constexpr const char* ADDON_NAME = "Discord Bridge";
-constexpr const char* ADDON_VERSION = "0.3.1";
+constexpr const char* ADDON_VERSION = "0.7.0";
 constexpr const char* CONFIG_FILE = "bpa_discord.properties";
 constexpr const char* CHANNELS_FILE = "bpa_discord_channels.json"; // short-lived interim format, only migrated
 constexpr const char* SETTINGS_FILE = "bpa_discord.json";
