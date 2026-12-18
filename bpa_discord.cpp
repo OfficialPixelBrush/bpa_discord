@@ -67,7 +67,7 @@ namespace {
 
 constexpr const char* ADDON_ID = "bpa_discord";
 constexpr const char* ADDON_NAME = "Discord Bridge";
-constexpr const char* ADDON_VERSION = "0.7.0";
+constexpr const char* ADDON_VERSION = "0.7.1";
 constexpr const char* CONFIG_FILE = "bpa_discord.properties";
 constexpr const char* CHANNELS_FILE = "bpa_discord_channels.json"; // short-lived interim format, only migrated
 constexpr const char* SETTINGS_FILE = "bpa_discord.json";
@@ -133,6 +133,9 @@ struct Config {
 	std::string postfix = DEFAULT_POSTFIX;
 	// "[name] reacted with :emoji:" notices for Discord reactions. Channels can override this.
 	bool reactions = true;
+	// Turn "@username" in player chat into a real Discord ping when that user exists in the
+	// channel's server. Off by default. Channels can override this.
+	bool mentions = false;
 	ReceiveMode receive = ReceiveMode::All;
 
 	// Channel topic status. Off by default: it overwrites the channel's existing topic and
@@ -162,10 +165,17 @@ struct LinkSpec {
 	std::optional<std::string> prefix;
 	std::optional<std::string> postfix;
 	std::optional<bool> reactions;
+	std::optional<bool> mentions;
 	std::optional<bool> topicStatus;
 };
 
 struct Session;
+
+// Result of looking up an "@name" in a server's member list. id 0 = no such user (or the lookup failed).
+struct MentionCacheEntry {
+	uint64_t id = 0;
+	std::chrono::steady_clock::time_point expires{};
+};
 
 // One bridged Discord channel (with its optional webhook and its resolved settings).
 struct Link {
@@ -179,9 +189,16 @@ struct Link {
 	std::string prefix;      // resolved (per-channel or global), already sanitised
 	std::string postfix;
 	bool reactions = true;
+	bool mentions = false;   // resolved: "@name" in player chat pings that Discord user
 	bool topicEnabled = false;
 
 	Session* session = nullptr; // the bot that serves this channel
+
+	// @mention lookups. The guild is only needed when guild_id isn't configured; it is read from the
+	// channel once. The cache is touched by the server thread and by D++ callbacks.
+	std::atomic<uint64_t> resolvedGuild{ 0 };
+	std::mutex mentionMutex;
+	std::map<std::string, MentionCacheEntry> mentionCache; // key: lower-case name
 
 	// Channel topic bookkeeping.
 	bool topicEverSent = false; // server thread only
@@ -759,13 +776,15 @@ std::map<std::string, std::string> ReadProperties(const char* _path) {
 constexpr const char* SETTINGS_HELP =
     "// bpa_discord settings (JSON; // and /* */ comments are allowed).\n"
     "//\n"
-    "// Global settings (a channel can override prefix, postfix, reactions and topic_status):\n"
+    "// Global settings (a channel can override prefix, postfix, reactions, mentions and topic_status):\n"
     "//   token             default bot token from the Discord Developer Portal (enable the Message Content Intent)\n"
     "//   guild_id          optional: register slash commands to this server instantly (otherwise globally, which\n"
     "//                     can take up to an hour to show up)\n"
     "//   prefix, postfix   text around a Discord user's name in-game, max 4 visible characters each.\n"
     "//                     Colour codes like &9 are free. Defaults: [ and ]. \"\" means none.\n"
     "//   reactions         show \"[name] reacted with :thumbsup:\" in-game for Discord reactions (default true)\n"
+    "//   mentions          turn \"@username\" in player chat into a real Discord ping when that user is in the\n"
+    "//                     channel's server (default false). Only that one user is pinged, never @everyone.\n"
     "//   receive           \"all\" (default): players hear every channel; \"selected\": only the channel they\n"
     "//                     picked with /discord select\n"
     "//   topic_status      show live server status in the channel topics. OVERWRITES the topic and needs the\n"
@@ -785,7 +804,7 @@ constexpr const char* SETTINGS_HELP =
     "//                 skin face. Leave out to relay chat as the bot.\n"
     "//   bot_token     optional bot for this channel; falls back to the global token. Channels with the same\n"
     "//                 token share one bot connection.\n"
-    "//   guild_id, prefix, postfix, reactions, topic_status: optional per-channel overrides of the global\n"
+    "//   guild_id, prefix, postfix, reactions, mentions, topic_status: optional per-channel overrides of the global\n"
     "//                 settings. Leave a key out to use the global value.\n";
 
 struct Settings {
@@ -874,6 +893,7 @@ void ParseChannelEntries(const nlohmann::json& _array, std::vector<LinkSpec>& _o
 		spec.prefix = JsonOptionalText(item, "prefix");
 		spec.postfix = JsonOptionalText(item, "postfix");
 		spec.reactions = JsonOptionalBool(item, "reactions");
+		spec.mentions = JsonOptionalBool(item, "mentions");
 		spec.topicStatus = JsonOptionalBool(item, "topic_status");
 		_out.push_back(std::move(spec));
 	}
@@ -913,6 +933,7 @@ bool ParseSettings(const std::string& _text, Settings& _out, std::string* _error
 	readAffix("postfix", cfg.postfix);
 
 	cfg.reactions = JsonOptionalBool(root, "reactions").value_or(true);
+	cfg.mentions = JsonOptionalBool(root, "mentions").value_or(false);
 	cfg.receive = ToLower(JsonText(root, "receive")) == "selected" ? ReceiveMode::Selected : ReceiveMode::All;
 	cfg.topicEnabled = JsonOptionalBool(root, "topic_status").value_or(false);
 	if (const std::string v = JsonText(root, "topic_online"); !v.empty())
@@ -1001,6 +1022,7 @@ std::string BuildSettingsJson(const Config& _c, const std::vector<LinkSpec>& _sp
 		{ "prefix", JsonQuote(AffixForFile(_c.prefix)) },
 		{ "postfix", JsonQuote(AffixForFile(_c.postfix)) },
 		{ "reactions", boolText(_c.reactions) },
+		{ "mentions", boolText(_c.mentions) },
 		{ "receive", JsonQuote(_c.receive == ReceiveMode::Selected ? "selected" : "all") },
 		{ "topic_status", boolText(_c.topicEnabled) },
 		{ "topic_online", JsonQuote(_c.topicOnline) },
@@ -1034,6 +1056,8 @@ std::string BuildSettingsJson(const Config& _c, const std::vector<LinkSpec>& _sp
 			add("postfix", JsonQuote(AffixForFile(*s.postfix)));
 		if (s.reactions)
 			add("reactions", boolText(*s.reactions));
+		if (s.mentions)
+			add("mentions", boolText(*s.mentions));
 		if (s.topicStatus)
 			add("topic_status", boolText(*s.topicStatus));
 
@@ -1344,6 +1368,192 @@ std::function<void(const dpp::confirmation_callback_t&)> SendCallback(Bot* _bot,
 	};
 }
 
+// ---------------------------------------------------------------------------------
+// @mentions: "@gamer53" in player chat becomes a real ping when that user is in the channel's
+// Discord server. Names are looked up through the guild member search endpoint (the bot has to be
+// in that server) and the answers are remembered for a while.
+// ---------------------------------------------------------------------------------
+
+// Discord usernames are 2 to 32 characters of a-z, 0-9, "_" and ".".
+constexpr size_t MENTION_NAME_MIN = 2;
+constexpr size_t MENTION_NAME_MAX = 32;
+// Distinct names looked up per chat message; further ones stay plain text.
+constexpr size_t MENTION_MAX_LOOKUPS = 5;
+constexpr long long MENTION_FOUND_SECONDS = 10 * 60;
+constexpr long long MENTION_MISSING_SECONDS = 5 * 60;
+constexpr long long MENTION_ERROR_SECONDS = 60;
+constexpr size_t MENTION_CACHE_MAX = 512;
+
+struct MentionCandidate {
+	size_t start;       // position of the "@"
+	size_t length;      // "@" plus the name
+	std::string name;   // lower-case, without the "@"
+};
+
+bool IsMentionNameChar(char _c) {
+	const unsigned char c = static_cast<unsigned char>(_c);
+	return std::isalnum(c) != 0 || c == '_' || c == '.';
+}
+
+// Finds "@name" in chat text. An "@" glued to a preceding word ("me@example.com") is not a mention,
+// and neither are @everyone and @here.
+std::vector<MentionCandidate> FindMentionCandidates(const std::string& _text) {
+	std::vector<MentionCandidate> found;
+	for (size_t i = 0; i < _text.size(); ++i) {
+		if (_text[i] != '@')
+			continue;
+		if (i > 0 && IsMentionNameChar(_text[i - 1]))
+			continue;
+
+		size_t end = i + 1;
+		while (end < _text.size() && IsMentionNameChar(_text[end]))
+			++end;
+		const size_t runEnd = end;
+		while (end > i + 1 && _text[end - 1] == '.') // a full stop ending the sentence
+			--end;
+
+		const size_t length = end - (i + 1);
+		i = runEnd - 1;
+		if (length < MENTION_NAME_MIN || length > MENTION_NAME_MAX)
+			continue;
+
+		std::string name = ToLower(_text.substr(end - length, length));
+		if (name == "everyone" || name == "here")
+			continue;
+		found.push_back({ end - length - 1, length + 1, std::move(name) });
+	}
+	return found;
+}
+
+// True when the name has a cached result; _id is 0 when it is known not to resolve.
+bool MentionCacheGet(Link& _link, const std::string& _name, uint64_t& _id) {
+	std::lock_guard lock(_link.mentionMutex);
+	const auto it = _link.mentionCache.find(_name);
+	if (it == _link.mentionCache.end())
+		return false;
+	if (std::chrono::steady_clock::now() >= it->second.expires) {
+		_link.mentionCache.erase(it);
+		return false;
+	}
+	_id = it->second.id;
+	return true;
+}
+
+void MentionCachePut(Link& _link, const std::string& _name, uint64_t _id, long long _seconds) {
+	std::lock_guard lock(_link.mentionMutex);
+	if (_link.mentionCache.size() >= MENTION_CACHE_MAX)
+		_link.mentionCache.clear();
+	_link.mentionCache[_name] = { _id, std::chrono::steady_clock::now() + std::chrono::seconds(_seconds) };
+}
+
+// Calls _done with the Discord server id of the link's channel (0 if it couldn't be found).
+// May call back on a D++ thread.
+void WithGuildId(Bot* _bot, Link* _link, std::function<void(uint64_t)> _done) {
+	if (const dpp::snowflake configured = ParseSnowflake(_link->guildId); configured != 0) {
+		_done(static_cast<uint64_t>(configured));
+		return;
+	}
+	if (const uint64_t known = _link->resolvedGuild.load(); known != 0) {
+		_done(known);
+		return;
+	}
+	_link->session->cluster->channel_get(_link->channel, [_bot, _link, _done](const dpp::confirmation_callback_t& _result) {
+		if (_result.is_error()) {
+			LogAsync(*_bot, Level::Warn,
+			         "Couldn't read the Discord server of channel '" + _link->label +
+			             "', so @mentions are left as plain text: " + _result.get_error().message);
+			_done(0);
+			return;
+		}
+		const uint64_t guild = static_cast<uint64_t>(_result.get<dpp::channel>().guild_id);
+		_link->resolvedGuild.store(guild);
+		_done(guild);
+	});
+}
+
+// Looks one name up in the server's member list. The exact username wins; otherwise a nickname or
+// display name counts, but only when exactly one member has it. _done gets 0 when nobody matches.
+// Runs on D++ threads.
+void LookupMention(Bot* _bot, Link* _link, uint64_t _guild, const std::string& _name,
+                   std::function<void(uint64_t)> _done) {
+	const std::string url = "https://discord.com/api/v10/guilds/" + std::to_string(_guild) +
+	                        "/members/search?limit=10&query=" + _name; // names are [a-z0-9_.] only
+
+	_link->session->cluster->request(
+	    url, dpp::m_get,
+	    [_bot, _link, _name, _done](const dpp::http_request_completion_t& _r) {
+		    if (_r.status < 200 || _r.status >= 300) {
+			    LogAsync(*_bot, Level::Warn,
+			             std::format("Couldn't look up @{} in channel '{}' (HTTP {}); the mention is left as plain "
+			                         "text. Is the bot a member of that Discord server?",
+			                         _name, _link->label, _r.status));
+			    MentionCachePut(*_link, _name, 0, MENTION_ERROR_SECONDS);
+			    _done(0);
+			    return;
+		    }
+
+		    uint64_t byUsername = 0;
+		    std::vector<uint64_t> byOtherName;
+		    try {
+			    const nlohmann::json members = nlohmann::json::parse(_r.body);
+			    if (members.is_array()) {
+				    for (const auto& member : members) {
+					    const auto userIt = member.find("user");
+					    if (userIt == member.end() || !userIt->is_object())
+						    continue;
+					    const dpp::snowflake id = ParseSnowflake(JsonText(*userIt, "id"));
+					    if (id == 0)
+						    continue;
+					    const uint64_t idValue = static_cast<uint64_t>(id);
+
+					    if (ToLower(JsonText(*userIt, "username")) == _name) {
+						    byUsername = idValue;
+						    break;
+					    }
+					    const bool otherMatch = ToLower(JsonText(member, "nick")) == _name ||
+					                            ToLower(JsonText(*userIt, "global_name")) == _name;
+					    if (otherMatch && std::find(byOtherName.begin(), byOtherName.end(), idValue) == byOtherName.end())
+						    byOtherName.push_back(idValue);
+				    }
+			    }
+		    } catch (const std::exception&) {
+			    // An unreadable answer is treated like "nobody found".
+		    }
+
+		    const uint64_t id = byUsername != 0 ? byUsername : (byOtherName.size() == 1 ? byOtherName[0] : 0);
+		    MentionCachePut(*_link, _name, id, id != 0 ? MENTION_FOUND_SECONDS : MENTION_MISSING_SECONDS);
+		    _done(id);
+	    },
+	    "", "application/json",
+	    { { "Authorization", "Bot " + _link->session->cluster->token },
+	      { "User-Agent", "DiscordBot (bpa_discord, 1.0)" } });
+}
+
+// Posts one chat line. Only the users in _pings can be pinged; everything else never can.
+void PostPlayerChat(Bot* _bot, Link* _link, const std::string& _username, const std::string& _content,
+                    const std::vector<dpp::snowflake>& _pings) {
+	if (!CanSend(*_bot, *_link))
+		return;
+
+	dpp::cluster& cluster = *_link->session->cluster;
+
+	if (_link->hasWebhook) {
+		dpp::webhook wh = _link->webhook;
+		wh.name = SanitizeWebhookUsername(_username);
+		wh.avatar_url = BuildSkinAvatarUrl(_username, 128);
+
+		dpp::message msg(_content);
+		msg.set_allowed_mentions(false, false, false, false, _pings, {});
+		cluster.execute_webhook(wh, msg, false, 0, "", SendCallback(_bot, _link, "chat via webhook"));
+		return;
+	}
+
+	// No webhook configured for this channel: plain message under the bot's identity.
+	dpp::message msg = MakeMessage(*_link, std::format("[{}] {}", RemoveMinecraftFormatting(_username), _content));
+	msg.set_allowed_mentions(false, false, false, false, _pings, {});
+	cluster.message_create(msg, SendCallback(_bot, _link, "chat message"));
+}
+
 // Sends one player's chat message to the channel they are currently talking through.
 void SendPlayerChat(Bot& _bot, Link& _link, const std::string& _username, const std::string& _message) {
 	if (!CanSend(_bot, _link))
@@ -1355,23 +1565,80 @@ void SendPlayerChat(Bot& _bot, Link& _link, const std::string& _username, const 
 
 	Bot* bot = &_bot;
 	Link* link = &_link;
-	dpp::cluster& cluster = *_link.session->cluster;
 
-	if (_link.hasWebhook) {
-		dpp::webhook wh = _link.webhook;
-		wh.name = SanitizeWebhookUsername(_username);
-		wh.avatar_url = BuildSkinAvatarUrl(_username, 128);
-
-		dpp::message msg(content);
-		msg.set_allowed_mentions(false, false, false, false, {}, {});
-		cluster.execute_webhook(wh, msg, false, 0, "", SendCallback(bot, link, "chat via webhook"));
+	std::vector<MentionCandidate> candidates;
+	if (_link.mentions)
+		candidates = FindMentionCandidates(content);
+	if (candidates.empty()) {
+		PostPlayerChat(bot, link, _username, content, {});
 		return;
 	}
 
-	// No webhook configured for this channel: plain message under the bot's identity.
-	cluster.message_create(
-	    MakeMessage(_link, std::format("[{}] {}", RemoveMinecraftFormatting(_username), content)),
-	    SendCallback(bot, link, "chat message"));
+	// Distinct names, capped. Names that were seen recently are answered from the cache; only the
+	// rest needs a round trip to Discord.
+	struct State {
+		std::mutex mutex;
+		std::map<std::string, uint64_t> ids; // lower-case name -> user id (0 = no such user)
+		size_t pending = 0;
+	};
+	auto state = std::make_shared<State>();
+	std::vector<std::string> toLookup;
+	std::vector<std::string> seen;
+	for (const MentionCandidate& c : candidates) {
+		if (std::find(seen.begin(), seen.end(), c.name) != seen.end())
+			continue;
+		if (seen.size() >= MENTION_MAX_LOOKUPS)
+			break;
+		seen.push_back(c.name);
+		uint64_t id = 0;
+		if (MentionCacheGet(_link, c.name, id))
+			state->ids[c.name] = id;
+		else
+			toLookup.push_back(c.name);
+	}
+
+	// Rewrites the resolved names as <@id> (last to first, so positions stay valid) and posts.
+	const std::string username = _username;
+	std::function<void()> finish = [bot, link, state, candidates, content, username]() {
+		std::string text = content;
+		std::vector<dpp::snowflake> pings;
+		std::lock_guard lock(state->mutex);
+		for (auto it = candidates.rbegin(); it != candidates.rend(); ++it) {
+			const auto found = state->ids.find(it->name);
+			if (found == state->ids.end() || found->second == 0)
+				continue;
+			text.replace(it->start, it->length, "<@" + std::to_string(found->second) + ">");
+			const dpp::snowflake id{ found->second };
+			if (std::find(pings.begin(), pings.end(), id) == pings.end())
+				pings.push_back(id);
+		}
+		PostPlayerChat(bot, link, username, text, pings);
+	};
+
+	if (toLookup.empty()) {
+		finish();
+		return;
+	}
+
+	state->pending = toLookup.size();
+	WithGuildId(bot, link, [bot, link, state, toLookup, finish](uint64_t _guild) {
+		if (_guild == 0) {
+			finish(); // couldn't find the server: send the text as it is
+			return;
+		}
+		for (const std::string& name : toLookup) {
+			LookupMention(bot, link, _guild, name, [state, name, finish](uint64_t _id) {
+				bool last = false;
+				{
+					std::lock_guard lock(state->mutex);
+					state->ids[name] = _id;
+					last = --state->pending == 0;
+				}
+				if (last)
+					finish();
+			});
+		}
+	});
 }
 
 // Join/leave embeds go to every bridged channel.
@@ -1854,6 +2121,7 @@ void BuildLinks(Bot& _bot, const std::vector<LinkSpec>& _specs) {
 		link->prefix = resolveAffix(spec.prefix, cfg.prefix, label, "prefix");
 		link->postfix = resolveAffix(spec.postfix, cfg.postfix, label, "postfix");
 		link->reactions = spec.reactions.value_or(cfg.reactions);
+		link->mentions = spec.mentions.value_or(cfg.mentions);
 		link->topicEnabled = spec.topicStatus.value_or(cfg.topicEnabled);
 
 		if (!spec.webhookUrl.empty()) {
