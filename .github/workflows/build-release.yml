@@ -322,7 +322,7 @@ jobs:
         run: |
           PREFIX="$RUNNER_TEMP/ppc"
           mkdir -p "$PREFIX/src"
-          PPC_FLAGS="-mcpu=750 -mbig-endian -mno-altivec --sysroot=/usr/powerpc-linux-gnu --gcc-install-dir=/usr/lib/gcc-cross/powerpc-linux-gnu/14"
+          PPC_FLAGS="-mcpu=750 -mbig-endian -mno-altivec --gcc-install-dir=/usr/lib/gcc-cross/powerpc-linux-gnu/14"
           CC_CMD="clang-${LINUX_CLANG_VERSION} --target=powerpc-linux-gnu $PPC_FLAGS"
           cat > "$PREFIX/toolchain.cmake" <<EOF
           set(CMAKE_SYSTEM_NAME Linux)
@@ -355,7 +355,7 @@ jobs:
 
           curl -fsSL https://github.com/openssl/openssl/releases/download/openssl-3.5.4/openssl-3.5.4.tar.gz | tar -xz -C "$PREFIX/src"
           cd "$PREFIX/src/openssl-3.5.4"
-          ./Configure linux-ppc --prefix="$PREFIX" --libdir=lib no-shared no-tests no-docs no-asm -fPIC \
+          ./Configure linux-ppc --prefix="$PREFIX" --libdir=lib no-shared no-legacy no-apps no-tests no-docs no-asm -fPIC \
             CC="$CC_CMD"
           make -j"$(nproc)"
           make install_sw
@@ -440,7 +440,7 @@ jobs:
 
           curl -fsSL https://github.com/openssl/openssl/releases/download/openssl-3.5.4/openssl-3.5.4.tar.gz | tar -xz -C "$PREFIX/src"
           cd "$PREFIX/src/openssl-3.5.4"
-          ./Configure linux-mips32 --prefix="$PREFIX" --libdir=lib no-shared no-tests no-docs no-asm -fPIC \
+          ./Configure linux-mips32 --prefix="$PREFIX" --libdir=lib no-shared no-legacy no-apps no-tests no-docs no-asm -fPIC \
             CC="$CC_CMD"
           make -j"$(nproc)"
           make install_sw
