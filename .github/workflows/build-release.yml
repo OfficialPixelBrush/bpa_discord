@@ -356,7 +356,7 @@ jobs:
 
           curl -fsSL https://github.com/openssl/openssl/releases/download/openssl-3.5.4/openssl-3.5.4.tar.gz | tar -xz -C "$PREFIX/src"
           cd "$PREFIX/src/openssl-3.5.4"
-          ./Configure linux-ppc --prefix="$PREFIX" --libdir=lib no-shared no-legacy no-apps no-tests no-docs no-asm -fPIC \
+          ./Configure linux-ppc --prefix="$PREFIX" --openssldir=/etc/ssl --libdir=lib no-shared no-legacy no-apps no-tests no-docs no-asm -fPIC \
             CC="$CC_CMD"
           make -j"$(nproc)"
           make install_sw
@@ -442,7 +442,7 @@ jobs:
 
           curl -fsSL https://github.com/openssl/openssl/releases/download/openssl-3.5.4/openssl-3.5.4.tar.gz | tar -xz -C "$PREFIX/src"
           cd "$PREFIX/src/openssl-3.5.4"
-          ./Configure linux-mips32 --prefix="$PREFIX" --libdir=lib no-shared no-legacy no-apps no-tests no-docs no-asm -fPIC \
+          ./Configure linux-mips32 --prefix="$PREFIX" --openssldir=/etc/ssl --libdir=lib no-shared no-legacy no-apps no-tests no-docs no-asm -fPIC \
             CC="$CC_CMD"
           make -j"$(nproc)"
           make install_sw

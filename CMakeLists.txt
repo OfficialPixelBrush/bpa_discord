@@ -23,7 +23,7 @@ if(NOT dpp_FOUND)
     FetchContent_Declare(
         dpp
         GIT_REPOSITORY https://github.com/brainboxdotcc/DPP.git
-        GIT_TAG        v10.1.3 # same version as Betrock++
+        GIT_TAG        v10.1.7
         GIT_SHALLOW    TRUE
     )
     set(DPP_BUILD_TEST OFF CACHE BOOL "" FORCE)
